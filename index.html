@@ -13,14 +13,26 @@ button.on{background:#ffcb47;color:#17132b;font-weight:700}
 #note{font-size:2.6em;margin:16px 0;min-height:1.4em}
 label{display:block;margin:12px 0}
 input[type=range]{width:100%}
+canvas{width:100%;height:200px;background:#0e0b1d;border-radius:12px}
+.row{display:flex;align-items:center;gap:8px;margin:8px 0;font-size:.85em}
+.row span{width:6.5em;text-align:left}.row b{width:4.5em;text-align:right}
+.bar{flex:1;height:14px;background:#0e0b1d;border-radius:7px;overflow:hidden}
+.bar i{display:block;height:100%;width:0;background:#6ee787}
 small{color:#b9b3d9}
 </style>
 </head>
 <body>
-<h1>ハモるん</h1>
+<h1>ハモるん <small>試作2号</small></h1>
 <p><small>必ず<b>有線イヤホン</b>をつけてください(スピーカーだとハウリングします)</small></p>
 <button id="start">マイクを入れる</button>
 <div id="note">–</div>
+<div id="cents"><small>&nbsp;</small></div>
+<canvas id="graph" width="880" height="400"></canvas>
+<div class="row"><span>マイク入力</span><div class="bar"><i id="inbar"></i></div><b id="indb">–</b></div>
+<div class="row"><span>ハモリ出力</span><div class="bar"><i id="outbar"></i></div><b id="outdb">–</b></div>
+<p><small><span style="color:#5ee0ff">■</span> 自分の声　<span style="color:#ffcb47">■</span> ハモリ</small></p>
+<label>マイク感度 <b id="mv">×4</b><input id="mic" type="range" min="1" max="30" step="0.5" value="4"></label>
+<label><input id="agc" type="checkbox"> スマホの自動音量調整を使う(切り替えたら一度「止める」)</label>
 <div id="modes">
 <button data-m="snap" class="on">音階に吸着</button><button data-m="raw">そのままずらす</button>
 </div>
@@ -39,14 +51,15 @@ class Harmonizer {
     this.inp=new Float32Array(this.N); this.out=new Float32Array(this.N);
     this.n=0; this.synth=0; this.mark=0; this.f0=0; this.hop=0; this.ratio=1; this.gain=0; this.snapped=null;
     this.p={mode:'snap',interval:'up3',key:0,harm:1,dry:0.5};
-    this.note=null; this.hnote=null;
+    this.note=null; this.hnote=null; this.m=null; this.hm=null; this.pin=0; this.ph=0; this.cnt=0;
+    this.p.mic=4;
   }
   detect(){ // YIN(1/4に間引いて計算量を減らす)
     const D=4, W=400, sr=this.sr/D, lo=Math.floor(sr/600), hi=Math.min(Math.ceil(sr/80),W-1);
     const x=new Float32Array(W+hi+1), start=this.n-x.length*D;
     let e=0;
     for(let i=0;i<x.length;i++){let s=0;for(let k=0;k<D;k++)s+=this.inp[(start+i*D+k)&this.M];x[i]=s/D;e+=x[i]*x[i];}
-    if(Math.sqrt(e/x.length)<0.008) return 0;
+    if(Math.sqrt(e/x.length)<0.006) return 0;
     const d=new Float32Array(hi+1); let sum=0;
     for(let t=1;t<=hi;t++){let s=0;for(let i=0;i<W;i++){const v=x[i]-x[i+t];s+=v*v;}sum+=s;d[t]=sum?s*t/sum:1;}
     for(let t=lo;t<hi;t++){
@@ -60,7 +73,7 @@ class Harmonizer {
   }
   update(){
     this.f0=this.detect();
-    if(!this.f0){this.ratio=1;this.note=this.hnote=null;this.snapped=null;return;}
+    if(!this.f0){this.ratio=1;this.note=this.hnote=this.m=this.hm=null;this.snapped=null;return;}
     const m=69+12*Math.log2(this.f0/440), {mode,interval,key}=this.p;
     let target;
     if(mode==='raw'){
@@ -75,7 +88,7 @@ class Harmonizer {
       target=notes[i+{up3:2,up5:4,dn3:-2}[interval]];
     }
     this.ratio=Math.pow(2,(target-m)/12);
-    this.note=Math.round(m); this.hnote=Math.round(target);
+    this.note=Math.round(m); this.hnote=Math.round(target); this.m=m; this.hm=target;
   }
   // TD-PSOLA: 声の1周期ずつを切り出して並べ直す(声質が変わりにくい)
   grain(){
@@ -94,15 +107,21 @@ class Harmonizer {
     }
     this.synth+=Math.max(16,Math.round(P/this.ratio));
   }
+  stats(){
+    const c=this.cnt||1, r={m:this.m,hm:this.hm,i:Math.sqrt(this.pin/c),o:Math.sqrt(this.ph/c)};
+    this.pin=this.ph=this.cnt=0; return r;
+  }
   process(input,output){
     for(let i=0;i<output.length;i++){
-      const x=input?input[i]:0;
+      const x=input?Math.max(-1,Math.min(1,input[i]*this.p.mic)):0;
       this.inp[this.n&this.M]=x;
       if(++this.hop>=512&&this.n>8192){this.hop=0;this.update();}
       while(this.synth-(this.f0?Math.round(this.sr/this.f0):256)<=this.n)this.grain();
       const j=this.n&this.M, h=this.out[j]; this.out[j]=0;
       this.gain+=((this.f0?1:0)-this.gain)*0.004;
-      output[i]=Math.tanh(x*this.p.dry+h*this.p.harm*this.gain);
+      const hv=h*this.p.harm*this.gain;
+      this.pin+=x*x; this.ph+=hv*hv; this.cnt++;
+      output[i]=Math.tanh(x*this.p.dry+hv);
       this.n++;
     }
   }
@@ -113,7 +132,7 @@ class Harmonizer {
 const $=s=>document.querySelector(s), NAMES=['ド','ド#','レ','レ#','ミ','ファ','ファ#','ソ','ソ#','ラ','ラ#','シ'];
 const EN=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
 EN.forEach((n,i)=>$('#key').add(new Option(n+'メジャー / '+EN[(i+9)%12]+'マイナー',i)));
-const params={mode:'snap',interval:'up3',key:0,harm:1,dry:0.5};
+const params={mode:'snap',interval:'up3',key:0,harm:1,dry:0.5,mic:4};
 let send=()=>{}, ctx;
 const push=()=>send({...params});
 function group(id,attr,name){
@@ -124,33 +143,62 @@ group('#modes','m','mode');group('#ivs','i','interval');
 $('#key').onchange=e=>{params.key=+e.target.value;push();};
 $('#hv').oninput=e=>{params.harm=+e.target.value;push();};
 $('#dv').oninput=e=>{params.dry=+e.target.value;push();};
-const show=(n,h)=>$('#note').textContent=n==null?'–':NAMES[n%12]+' → '+NAMES[h%12];
+const hist=[];let silent=0;
+const label=m=>NAMES[((m%12)+12)%12]+(Math.floor(m/12)-1);
+function meter(bar,txt,rms){
+  const db=rms>0?20*Math.log10(rms):-100, w=Math.max(0,Math.min(100,(db+60)/60*100));
+  $(bar).style.width=w+'%';$(bar).style.background=db>-6?'#ff6b6b':'#6ee787';
+  $(txt).textContent=db<=-99?'無音':Math.round(db)+'dB';
+}
+function draw(){
+  const c=$('#graph'),g=c.getContext('2d'),W=c.width,H=c.height;g.clearRect(0,0,W,H);
+  const last=[...hist].reverse().find(v=>v.m!=null), mid=last?Math.round((last.m+last.hm)/2):60, lo=mid-9, y=m=>H-(m-lo)/18*H;
+  g.font='22px system-ui';g.lineWidth=1;
+  for(let n=lo+1;n<lo+18;n++){if([1,3,6,8,10].includes(((n%12)+12)%12))continue;
+    g.strokeStyle='#2c2650';g.beginPath();g.moveTo(70,y(n));g.lineTo(W,y(n));g.stroke();g.fillStyle='#8a83b8';g.fillText(label(n),8,y(n)+7);}
+  for(const [k,col] of [['m','#5ee0ff'],['hm','#ffcb47']]){g.fillStyle=col;
+    hist.forEach((v,i)=>{if(v[k]!=null)g.fillRect(70+i*(W-70)/150,y(v[k])-4,7,8);});}
+}
+function show(v){
+  hist.push(v);if(hist.length>150)hist.shift();
+  if(v.m==null){$('#note').textContent='–';$('#cents').firstChild.textContent='\u00a0';}
+  else{const n=Math.round(v.m),c=Math.round((v.m-n)*100);
+    $('#note').textContent=label(n)+' → '+label(Math.round(v.hm));
+    $('#cents').firstChild.textContent=Math.round(440*Math.pow(2,(v.m-69)/12))+'Hz　ずれ '+(c>0?'+':'')+c+'セント';}
+  meter('#inbar','#indb',v.i);meter('#outbar','#outdb',v.o);draw();
+  silent=v.i<1e-5?silent+1:0;
+  if(silent===40)$('#msg').textContent='マイクから音が届いていません。ブラウザのマイク許可を確認してください';
+  else if(v.m!=null)$('#msg').textContent='声を認識しています';
+  else if(v.i>0.003)$('#msg').textContent='音は入っています。「はー」と長めに伸ばすか、マイク感度を上げてください';
+}
+$('#mic').oninput=e=>{params.mic=+e.target.value;$('#mv').textContent='×'+params.mic;push();};
+draw();
 
 async function workletNode(){
   const code=$('#dsp').textContent+`
   registerProcessor('h',class extends AudioWorkletProcessor{
     constructor(){super();this.h=new Harmonizer(sampleRate);this.c=0;this.port.onmessage=e=>this.h.p=e.data;}
-    process(i,o){const out=o[0][0];this.h.process(i[0][0],out);for(let k=1;k<o[0].length;k++)o[0][k].set(out);
-      if(++this.c%20===0)this.port.postMessage([this.h.note,this.h.hnote]);return true;}
+    process(i,o){const out=o[0][0];this.h.process(i[0]&&i[0][0],out);for(let k=1;k<o[0].length;k++)o[0][k].set(out);
+      if(++this.c%16===0)this.port.postMessage(this.h.stats());return true;}
   });`;
   try{await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code],{type:'text/javascript'})));}
   catch(e){await ctx.audioWorklet.addModule('data:text/javascript;charset=utf-8,'+encodeURIComponent(code));}
   const node=new AudioWorkletNode(ctx,'h',{outputChannelCount:[2]});
-  node.port.onmessage=e=>show(...e.data);
+  node.port.onmessage=e=>show(e.data);
   send=p=>node.port.postMessage(p);
   return node;
 }
 function fallbackNode(){
-  const h=new Harmonizer(ctx.sampleRate), node=ctx.createScriptProcessor(512,1,1);
-  node.onaudioprocess=e=>{h.process(e.inputBuffer.getChannelData(0),e.outputBuffer.getChannelData(0));show(h.note,h.hnote);};
+  let c=0;const h=new Harmonizer(ctx.sampleRate), node=ctx.createScriptProcessor(512,1,1);
+  node.onaudioprocess=e=>{h.process(e.inputBuffer.getChannelData(0),e.outputBuffer.getChannelData(0));if(++c%4===0)show(h.stats());};
   send=p=>h.p=p;
   return node;
 }
 $('#start').onclick=async()=>{
-  if(ctx){ctx.close();ctx=null;stream.getTracks().forEach(t=>t.stop());$('#start').textContent='マイクを入れる';show(null);return;}
+  if(ctx){ctx.close();ctx=null;stream.getTracks().forEach(t=>t.stop());$('#start').textContent='マイクを入れる';hist.length=0;draw();return;}
   try{
     ctx=new AudioContext({latencyHint:'interactive'});ctx.resume();
-    stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:$('#agc').checked}});
     let node;
     try{node=await workletNode();}catch(e){node=fallbackNode();}
     ctx.createMediaStreamSource(stream).connect(node).connect(ctx.destination);
