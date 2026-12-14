@@ -1,0 +1,164 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ハモるん 試作1号</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:440px;margin:0 auto;padding:20px;background:#17132b;color:#fff;text-align:center}
+button,select{font:inherit;border-radius:12px;border:0;padding:10px 14px;margin:4px}
+button{cursor:pointer;background:#3a3360;color:#fff}
+button.on{background:#ffcb47;color:#17132b;font-weight:700}
+#start{font-size:1.2em;width:100%}
+#note{font-size:2.6em;margin:16px 0;min-height:1.4em}
+label{display:block;margin:12px 0}
+input[type=range]{width:100%}
+small{color:#b9b3d9}
+</style>
+</head>
+<body>
+<h1>ハモるん</h1>
+<p><small>必ず<b>有線イヤホン</b>をつけてください(スピーカーだとハウリングします)</small></p>
+<button id="start">マイクを入れる</button>
+<div id="note">–</div>
+<div id="modes">
+<button data-m="snap" class="on">音階に吸着</button><button data-m="raw">そのままずらす</button>
+</div>
+<div id="ivs">
+<button data-i="up3" class="on">上の3度</button><button data-i="up5">上の5度</button><button data-i="dn3">下の3度</button>
+</div>
+<label>キー(吸着のときに使う) <select id="key"></select></label>
+<label>ハモリの音量<input id="hv" type="range" min="0" max="2" step="0.05" value="1"></label>
+<label>自分の声の音量<input id="dv" type="range" min="0" max="1.5" step="0.05" value="0.5"></label>
+<p id="msg"><small></small></p>
+
+<script id="dsp">
+class Harmonizer {
+  constructor(sr){
+    this.sr=sr; this.N=65536; this.M=this.N-1;
+    this.inp=new Float32Array(this.N); this.out=new Float32Array(this.N);
+    this.n=0; this.synth=0; this.mark=0; this.f0=0; this.hop=0; this.ratio=1; this.gain=0; this.snapped=null;
+    this.p={mode:'snap',interval:'up3',key:0,harm:1,dry:0.5};
+    this.note=null; this.hnote=null;
+  }
+  detect(){ // YIN(1/4に間引いて計算量を減らす)
+    const D=4, W=400, sr=this.sr/D, lo=Math.floor(sr/600), hi=Math.min(Math.ceil(sr/80),W-1);
+    const x=new Float32Array(W+hi+1), start=this.n-x.length*D;
+    let e=0;
+    for(let i=0;i<x.length;i++){let s=0;for(let k=0;k<D;k++)s+=this.inp[(start+i*D+k)&this.M];x[i]=s/D;e+=x[i]*x[i];}
+    if(Math.sqrt(e/x.length)<0.008) return 0;
+    const d=new Float32Array(hi+1); let sum=0;
+    for(let t=1;t<=hi;t++){let s=0;for(let i=0;i<W;i++){const v=x[i]-x[i+t];s+=v*v;}sum+=s;d[t]=sum?s*t/sum:1;}
+    for(let t=lo;t<hi;t++){
+      if(d[t]<0.18){
+        while(t+1<hi&&d[t+1]<d[t])t++;
+        const a=d[t-1],b=d[t],c=d[t+1],den=a-2*b+c;
+        return sr/(t+(den?0.5*(a-c)/den:0));
+      }
+    }
+    return 0;
+  }
+  update(){
+    this.f0=this.detect();
+    if(!this.f0){this.ratio=1;this.note=this.hnote=null;this.snapped=null;return;}
+    const m=69+12*Math.log2(this.f0/440), {mode,interval,key}=this.p;
+    let target;
+    if(mode==='raw'){
+      target=m+{up3:4,up5:7,dn3:-3}[interval];
+    }else{
+      const scale=[0,2,4,5,7,9,11], notes=[];
+      for(let o=-1;o<10;o++)for(const s of scale)notes.push(o*12+key+s);
+      let i=0;for(let j=1;j<notes.length;j++)if(Math.abs(notes[j]-m)<Math.abs(notes[i]-m))i=j;
+      // 境目でハモリがバタつかないようにする
+      if(this.snapped!==null&&Math.abs(notes[this.snapped]-m)<Math.abs(notes[i]-m)+0.3)i=this.snapped;
+      this.snapped=i;
+      target=notes[i+{up3:2,up5:4,dn3:-2}[interval]];
+    }
+    this.ratio=Math.pow(2,(target-m)/12);
+    this.note=Math.round(m); this.hnote=Math.round(target);
+  }
+  // TD-PSOLA: 声の1周期ずつを切り出して並べ直す(声質が変わりにくい)
+  grain(){
+    const P=this.f0?Math.round(this.sr/this.f0):256;
+    const want=this.synth-Math.round(2.5*P)-32;
+    if(want-this.mark>4*P||this.mark>want+2*P)this.mark=want-P;
+    while(this.mark+P<=want){
+      let best=this.mark+P, v=-1e9, r=this.f0?P>>3:0;
+      for(let k=-r;k<=r;k++){const s=this.inp[(this.mark+P+k)&this.M];if(s>v){v=s;best=this.mark+P+k;}}
+      this.mark=best;
+    }
+    const g=1/Math.max(this.ratio,1);
+    for(let k=-P;k<P;k++){
+      const w=0.5+0.5*Math.cos(Math.PI*k/P);
+      if(this.synth+k>=this.n)this.out[(this.synth+k)&this.M]+=this.inp[(this.mark+k)&this.M]*w*(this.ratio>1?g:1);
+    }
+    this.synth+=Math.max(16,Math.round(P/this.ratio));
+  }
+  process(input,output){
+    for(let i=0;i<output.length;i++){
+      const x=input?input[i]:0;
+      this.inp[this.n&this.M]=x;
+      if(++this.hop>=512&&this.n>8192){this.hop=0;this.update();}
+      while(this.synth-(this.f0?Math.round(this.sr/this.f0):256)<=this.n)this.grain();
+      const j=this.n&this.M, h=this.out[j]; this.out[j]=0;
+      this.gain+=((this.f0?1:0)-this.gain)*0.004;
+      output[i]=Math.tanh(x*this.p.dry+h*this.p.harm*this.gain);
+      this.n++;
+    }
+  }
+}
+</script>
+
+<script>
+const $=s=>document.querySelector(s), NAMES=['ド','ド#','レ','レ#','ミ','ファ','ファ#','ソ','ソ#','ラ','ラ#','シ'];
+const EN=['C','C#','D','D#','E','F','F#','G','G#','A','A#','B'];
+EN.forEach((n,i)=>$('#key').add(new Option(n+'メジャー / '+EN[(i+9)%12]+'マイナー',i)));
+const params={mode:'snap',interval:'up3',key:0,harm:1,dry:0.5};
+let send=()=>{}, ctx;
+const push=()=>send({...params});
+function group(id,attr,name){
+  $(id).onclick=e=>{const v=e.target.dataset[attr];if(!v)return;params[name]=v;
+    [...$(id).children].forEach(b=>b.classList.toggle('on',b===e.target));push();};
+}
+group('#modes','m','mode');group('#ivs','i','interval');
+$('#key').onchange=e=>{params.key=+e.target.value;push();};
+$('#hv').oninput=e=>{params.harm=+e.target.value;push();};
+$('#dv').oninput=e=>{params.dry=+e.target.value;push();};
+const show=(n,h)=>$('#note').textContent=n==null?'–':NAMES[n%12]+' → '+NAMES[h%12];
+
+async function workletNode(){
+  const code=$('#dsp').textContent+`
+  registerProcessor('h',class extends AudioWorkletProcessor{
+    constructor(){super();this.h=new Harmonizer(sampleRate);this.c=0;this.port.onmessage=e=>this.h.p=e.data;}
+    process(i,o){const out=o[0][0];this.h.process(i[0][0],out);for(let k=1;k<o[0].length;k++)o[0][k].set(out);
+      if(++this.c%20===0)this.port.postMessage([this.h.note,this.h.hnote]);return true;}
+  });`;
+  try{await ctx.audioWorklet.addModule(URL.createObjectURL(new Blob([code],{type:'text/javascript'})));}
+  catch(e){await ctx.audioWorklet.addModule('data:text/javascript;charset=utf-8,'+encodeURIComponent(code));}
+  const node=new AudioWorkletNode(ctx,'h',{outputChannelCount:[2]});
+  node.port.onmessage=e=>show(...e.data);
+  send=p=>node.port.postMessage(p);
+  return node;
+}
+function fallbackNode(){
+  const h=new Harmonizer(ctx.sampleRate), node=ctx.createScriptProcessor(512,1,1);
+  node.onaudioprocess=e=>{h.process(e.inputBuffer.getChannelData(0),e.outputBuffer.getChannelData(0));show(h.note,h.hnote);};
+  send=p=>h.p=p;
+  return node;
+}
+$('#start').onclick=async()=>{
+  if(ctx){ctx.close();ctx=null;stream.getTracks().forEach(t=>t.stop());$('#start').textContent='マイクを入れる';show(null);return;}
+  try{
+    ctx=new AudioContext({latencyHint:'interactive'});ctx.resume();
+    stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:false,noiseSuppression:false,autoGainControl:false}});
+    let node;
+    try{node=await workletNode();}catch(e){node=fallbackNode();}
+    ctx.createMediaStreamSource(stream).connect(node).connect(ctx.destination);
+    await ctx.resume();push();
+    $('#start').textContent='止める';$('#msg').textContent='「はー」と伸ばしてみてください';
+  }catch(e){if(ctx)ctx.close();ctx=null;$('#msg').textContent='マイクを使えませんでした: '+e.message;}
+};
+let stream;
+</script>
+</body>
+</html>
